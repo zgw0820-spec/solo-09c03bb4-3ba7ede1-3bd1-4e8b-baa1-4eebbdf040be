@@ -1,0 +1,7 @@
+# 两次实验的 HTTP 响应（同一次运行）
+## A 普通查单（超时，无响应体）:
+
+## A 应急查单:
+{"order_no":"GATE-01","mode":"emergency","snapshot_version":15,"status":"not_posted","posted":false,"waiting_sync":true,"message":"应急模式：换签仍在等待 WAL 同步，尚未入账；同步放行后才有成功回执","query_ms":0.01,"pid":828}
+## B 普通查单:
+普通查单 HTTP=000 耗时=2.500461s

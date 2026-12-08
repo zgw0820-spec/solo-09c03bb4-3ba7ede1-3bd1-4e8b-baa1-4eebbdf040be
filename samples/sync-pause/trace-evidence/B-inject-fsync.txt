@@ -1,0 +1,3 @@
+# 实验B（strace 6.1 实测，2026-12-08）：换签线程 tid=1017，真实 fsync 被注入拖 3 秒
+1017  22:26:00.737616 fsync(3 <unfinished ...>
+1017  22:26:03.743302 <... fsync resumed>) = 0 (DELAYED)

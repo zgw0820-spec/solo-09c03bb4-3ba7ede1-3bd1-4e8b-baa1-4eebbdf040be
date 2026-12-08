@@ -30,6 +30,14 @@ class ReplaceIn(BaseModel):
     simulate_crash: bool = False  # 演练：落盘后崩溃，回执不送达
 
 
+class EmergencyIn(BaseModel):
+    on: bool
+
+
+class SyncPauseIn(BaseModel):
+    paused: bool
+
+
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(STATIC / "index.html")
@@ -52,7 +60,10 @@ def replace(inp: ReplaceIn):
 
 @app.get("/api/orders/{order_no}")
 def get_order(order_no: str):
+    t0 = time.perf_counter()
     code, body = store.get_order(order_no)
+    body["query_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+    body["pid"] = os.getpid()
     return JSONResponse(body, status_code=code)
 
 
@@ -65,6 +76,23 @@ def get_seal(seal_no: str):
 @app.get("/api/state")
 def state():
     return store.stats()
+
+
+@app.post("/admin/sync/pause")
+def sync_pause(inp: SyncPauseIn):
+    """暂停/恢复 WAL 同步（门闩在 fsync 前拦截换签线程）。"""
+    return store.set_sync_paused(inp.paused)
+
+
+@app.post("/admin/emergency")
+def emergency(inp: EmergencyIn):
+    """开/关应急查单模式：查单走已落盘快照，不再等业务全局锁。"""
+    return store.set_emergency(inp.on)
+
+
+@app.get("/admin/control")
+def control():
+    return store.control_state()
 
 
 @app.post("/admin/kill")

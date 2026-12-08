@@ -30,8 +30,14 @@
   th { background:#f6f8fa; }
   .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11.5px; }
   .pill.ok { background:#dafbe1; color:var(--ok); } .pill.warn { background:#fff8c5; color:var(--warn); } .pill.err { background:#ffebe9; color:var(--err); }
+  .pill.info { background:#ddf4ff; color:#0969da; }
   .mut { color:var(--mut); font-size:12px; }
   #ops { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+  .modebar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; font-size:13px; }
+  .modebar b { font-family:ui-monospace,monospace; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .qrow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  .qrow input { width:200px; }
 </style>
 </head>
 <body>
@@ -40,6 +46,31 @@
   <div id="walbar">WAL 状态加载中…</div>
 </header>
 <main>
+  <div class="card" id="emergCard" style="border-color:#0969da;">
+    <h2>应急查单（换签回执迟迟未到 · 班长查入账）</h2>
+    <div class="modebar">
+      <span>服务 PID：<b id="svcPid">-</b></span>
+      <span>WAL 同步：<span id="syncState" class="pill ok">放行中</span></span>
+      <span>查单模式：<span id="modeState" class="pill info">普通模式</span></span>
+      <span>应急查单次数：<b id="emCnt">0</b></span>
+      <span>在途换签（等同步）：<b id="inflight">0</b></span>
+    </div>
+    <div id="ops">
+      <button class="danger" onclick="setSync(true)">① 暂停 WAL 同步</button>
+      <button class="primary" onclick="setEmergency(true)">② 原进程打开应急模式</button>
+      <button onclick="queryOrder(true)">应急查单（快照，不抢锁）</button>
+      <button onclick="queryOrder(false)">普通查单（走全局锁）</button>
+      <button class="primary" onclick="setEmergency(false)">切回普通模式</button>
+      <button class="danger" onclick="setSync(false)">③ 恢复 WAL 同步</button>
+    </div>
+    <div class="qrow">
+      <label style="margin:0;">要查的换签单号</label>
+      <input id="qOrder" value="JD-EMG-0001">
+      <span class="mut">提示：先暂停同步 → 再在工位 A 用该单号换签（会卡住等回执）→ 应急查单应秒回“未入账” → 恢复同步后换签成功，再查即“已入账”。</span>
+    </div>
+    <div class="log" id="logEmg"></div>
+  </div>
+
   <div class="row">
     <div class="card" id="stA">
       <h2>工位 A</h2>
@@ -96,9 +127,14 @@
 const $ = id => document.getElementById(id);
 let lastPid = null;
 
-async function jfetch(method, url, body){
+async function jfetch(method, url, body, timeoutMs){
   const opt = {method, headers:{'Content-Type':'application/json'}};
   if (body !== undefined) opt.body = JSON.stringify(body);
+  if (timeoutMs !== undefined) {
+    const c = new AbortController();
+    opt.signal = c.signal;
+    setTimeout(() => c.abort(), timeoutMs);
+  }
   const r = await fetch(url, opt);
   let j; try { j = await r.json(); } catch { j = {}; }
   return {status: r.status, body: j};
@@ -180,14 +216,35 @@ async function tornExit(){
 }
 
 async function refresh(){
+  // /admin/control 无锁，任何时刻都能回；先用它更新模式/在途/PID 状态条
+  let ctrl = null;
+  try { ctrl = (await jfetch('GET','/admin/control', undefined, 3000)).body; }
+  catch(e) { $('walbar').textContent = '控制面获取失败：' + e; return; }
+  $('svcPid').textContent = ctrl.pid; lastPid = ctrl.pid;
+  $('emCnt').textContent = ctrl.emergency_queries ?? 0;
+  $('inflight').textContent = (ctrl.in_flight||[]).length;
+  const paused = !!ctrl.sync_paused, emg = !!ctrl.emergency_mode;
+  const ss = $('syncState');
+  ss.textContent = paused ? '已暂停（换签卡在 fsync 前）' : '放行中';
+  ss.className = 'pill ' + (paused ? 'err' : 'ok');
+  const ms = $('modeState');
+  ms.textContent = emg ? '应急模式（读已落盘快照）' : '普通模式（走全局锁）';
+  ms.className = 'pill ' + (emg ? 'warn' : 'info');
+  // /api/state 在普通模式下走全局锁；同步暂停且锁被占时可能阻塞，给 3s 超时并降级
+  let s;
+  try { s = (await jfetch('GET','/api/state', undefined, 3000)).body; }
+  catch(e) {
+    $('walbar').textContent =
+      `PID ${ctrl.pid}｜状态表暂时取不到：普通模式下状态查询在等全局锁（${e.name==='AbortError'?'3s 超时':e}）——打开应急模式或恢复同步后恢复`;
+    return;
+  }
   try {
-    const s = (await jfetch('GET','/api/state')).body;
-    lastPid = s.pid;
     const w = s.wal, rc = w.recovery;
     $('walbar').textContent =
-      `WAL：有效记录 ${w.records} 条｜本进程实际同步(fsync) ${w.sync_count} 次｜文件 ${w.size_bytes}B｜` +
+      `PID ${s.pid}｜WAL：有效记录 ${w.records} 条｜本进程实际同步(fsync) ${w.sync_count} 次｜文件 ${w.size_bytes}B｜` +
       `上次启动重放 ${rc.applied} 条` + (rc.torn ? `｜丢弃半写尾 ${rc.discarded_bytes}B` : '') +
-      (rc.seeded ? '｜本次为首次建库(已播种)' : '') + `｜封签盒余 ${s.pool_remaining} 张`;
+      (rc.seeded ? '｜本次为首次建库(已播种)' : '') + `｜封签盒余 ${s.pool_remaining} 张` +
+      (s.snapshot_version !== undefined ? `｜快照版本 ${s.snapshot_version}` : '');
     $('tblInst').querySelector('tbody').innerHTML = s.instruments.map(i =>
       `<tr><td>${i.code}</td><td>${i.model}</td><td><b>${i.seal}</b></td></tr>`).join('');
     $('tblPool').querySelector('tbody').innerHTML = s.pool.map(p =>
@@ -195,8 +252,61 @@ async function refresh(){
     $('tblOrders').querySelector('tbody').innerHTML = s.orders.map(o =>
       `<tr><td>${o.order_no}</td><td>${o.instrument}</td><td>${o.old_seal}</td><td><b>${o.new_seal}</b></td><td>${o.seq}</td><td>${new Date(o.ts*1000).toLocaleString('zh-CN',{hour12:false})}</td></tr>`).join('');
   } catch(e) {
-    $('walbar').textContent = '状态获取失败：' + e;
+    $('walbar').textContent = '状态解析失败：' + e;
   }
+}
+
+async function setSync(paused){
+  const t0 = performance.now();
+  try {
+    const r = await jfetch('POST','/admin/sync/pause',{paused});
+    log('logEmg', paused ? 'warn' : 'ok',
+      `${paused ? '已暂停' : '已恢复'} WAL 同步（耗时 ${Math.round(performance.now()-t0)}ms，PID=${r.body.pid}）——` +
+      (paused ? '此后换签会阻塞在 fsync 前，不落盘不入账' : '阻塞中的换签继续 fsync 并发出成功回执，无需重发'));
+  } catch(e) { log('logEmg','err','同步控制失败：'+e); }
+  refresh();
+}
+
+async function setEmergency(on){
+  const t0 = performance.now();
+  try {
+    const r = await jfetch('POST','/admin/emergency',{on});
+    log('logEmg', on ? 'warn' : 'ok',
+      `${on ? '已打开' : '已关闭'}应急查单模式（耗时 ${Math.round(performance.now()-t0)}ms，PID=${r.body.pid}）——` +
+      (on ? '查单改读已落盘快照，不再等全局锁，等待中的查单也会立即返回' : '查单重新走普通全局锁路径'));
+  } catch(e) { log('logEmg','err','应急模式切换失败：'+e); }
+  refresh();
+}
+
+async function queryOrder(emergencyHint){
+  const order = $('qOrder').value.trim();
+  if (!order) { log('logEmg','err','先填要查的单号'); return; }
+  const t0 = performance.now();
+  try {
+    // 8 秒前端超时：普通查单在同步暂停+锁占用时会一直阻塞，到时给出提示；
+    // 打开应急模式或恢复同步后，在途请求本身仍会自行返回，无需重发。
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const r = await fetch('/api/orders/'+encodeURIComponent(order), {signal: ctrl.signal})
+      .then(async resp => {
+        let j; try { j = await resp.json(); } catch { j = {}; }
+        return {status: resp.status, body: j};
+      }).finally(() => clearTimeout(timer));
+    const ms = Math.round(performance.now()-t0);
+    const b = r.body;
+    if (b.status === 'posted' || (b.status === 'ok' && b.order)) {
+      const o = b.order;
+      log('logEmg','ok',
+        `[${r.status}] 单号 ${order} 已入账（${b.mode==='emergency'?'应急快照':'普通'}，查单耗时 ${ms}ms / 服务端 ${b.query_ms}ms，PID=${b.pid}）\n` +
+        `当次新签=${o.new_seal}｜仪表 ${o.instrument} 当前封签=${b.current_seal}｜同一份已落盘状态版本=${b.snapshot_version}`);
+    } else {
+      log('logEmg','warn',
+        `[${r.status}] 单号 ${order} ${b.waiting_sync ? '仍在等 WAL 同步，' : ''}未入账（${b.mode||''}，查单耗时 ${ms}ms / 服务端 ${b.query_ms}ms，PID=${b.pid}）\n${b.message||''}`);
+    }
+  } catch(e) {
+    log('logEmg','err',`查单请求 8s 超时（${Math.round(performance.now()-t0)}ms）：普通查单在同步暂停+锁占用时会一直阻塞，属预期；请打开应急模式再查，或恢复同步。`);
+  }
+  refresh();
 }
 refresh();
 </script>

@@ -1,0 +1,6 @@
+# 实验A（strace 6.1 实测，2026-12-08）：换签线程 tid=837
+# write WAL 帧 -> 门闩 Event 的 futex 等待 -> 恢复唤醒后才 fsync
+837   22:25:09.710470 write(3, "\210\0\0\0\331\242.4{\"type\":\"replace\",\"order"..., 144) = 144
+837   22:25:13.246490 futex(0xa563d4, FUTEX_WAIT_BITSET_PRIVATE, 0, {tv_sec=2900667, tv_nsec=350091567}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+837   22:25:13.247187 fsync(3 <unfinished ...>
+837   22:25:13.247572 <... fsync resumed>) = 0
